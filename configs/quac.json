@@ -1,0 +1,14 @@
+{
+  "dataset": "quac",
+  "input": "raw/val.json",
+  "model": "model",
+  "selector": "ema",
+  "page_size": 64,
+  "budget": 0.125,
+  "length": 8192,
+  "limit": 1,
+  "history_mode": "reference",
+  "title_visible": false,
+  "seed": 107,
+  "max_new_tokens": 24
+}

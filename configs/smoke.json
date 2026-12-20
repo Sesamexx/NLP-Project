@@ -1,0 +1,10 @@
+{
+  "dataset": "tiny",
+  "input": "fixtures/tiny.jsonl",
+  "selector": "ema",
+  "page_size": 4,
+  "budget": 0.125,
+  "history_mode": "reference",
+  "title_visible": false,
+  "seed": 107
+}
