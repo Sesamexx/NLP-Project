@@ -21,7 +21,7 @@
 
 ## 2. 当前实现与模块边界
 
-现有框架支持用固定页码分别验证选择、取页、生成和评分。参考后端完整保留源 KV。Proposal 中的 GPU 热页、CPU 冷页、INT4、异步传输及其性能收益不能当作已实现或已验证。真实数据入口包括项目改编的 QuAC 以及 [LongBench、SCBench 和 RULER 的指定任务](EVALUATION.md)。使用适配器不代表已完成整套基准。
+现有框架支持用固定页码分别验证选择、取页、生成和评分。参考后端完整保留源 KV。Proposal 中的 GPU 热页、CPU 冷页、INT4、异步传输及其性能收益不能当作已实现或已验证。当前真实数据入口是项目改编的 QuAC，不能据此宣称完成 Proposal 的整套基准。
 
 | 模块 | 代码与调用约定 |
 |---|---|
@@ -33,6 +33,10 @@
 | 评测 · Zhao | [metrics.py](trajkv/eval/metrics.py) 的 `evaluate(layout, pages, previous, labels, answer)` 返回命中、召回、新增页数和 F1。[oracle.py](trajkv/eval/oracle.py) 单独处理使用当前标注的诊断 |
 
 各模块只在实际用到时导入模型、分词器或 GPU 依赖。不要复制评测循环。改共享字段、主循环或数据格式前与使用方对齐，不兼容变化须升级日志版本。
+
+### 数据与评测更新
+
+初版框架只接入 QuAC。现在还可以通过同一个入口运行 [LongBench、SCBench 和 RULER 的指定任务](EVALUATION.md)。新增任务请查看 `task_score` 和 `reporting.task_metric`。运行适配器不代表已完成整套基准。
 
 ### 数据和选页
 
