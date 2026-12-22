@@ -21,7 +21,7 @@
 
 ## 2. 当前实现与模块边界
 
-现有框架支持用固定页码分别验证选择、取页、生成和评分。参考后端完整保留源 KV。Proposal 中的 GPU 热页、CPU 冷页、INT4、异步传输及其性能收益不能当作已实现或已验证。当前真实数据入口是项目改编的 QuAC，不能据此宣称完成 Proposal 的整套基准。
+现有框架支持用固定页码分别验证选择、取页、生成和评分。参考后端完整保留源 KV。双层后端 `two_tier` 实现原精度 CPU 源缓存及 GPU 热页复用。INT4 和异步传输尚未实现，实际性能以测量结果为准。当前真实数据入口是项目改编的 QuAC，不能据此宣称完成 Proposal 的整套基准。
 
 | 模块 | 代码与调用约定 |
 |---|---|
@@ -47,6 +47,8 @@
 设指令前缀长 `P`。保留前缀 `[0,P)`，每层 K 和 V 沿维度 2 按原顺序取出 `P + 文档位置`。可写缓存的物理长度为 `P + 选中 token 数`，下一 token 的绝对位置仍为 `P + N`。不要用压缩长度重设 RoPE 位置。
 
 每轮在独立副本上追加提示与答案，不污染源。测试非连续页、残缺末页和 A → B → A 恢复。测双层缓存前确认主循环和后端均不持有多余的 GPU 全量副本。记录实际主机到显卡传输字节，未测填 `null`。逻辑换页数不能代替该读数。
+
+`two_tier` 加载时将源 KV 转至 CPU 并替换 `PrefillResult.source`，保留原始精度；从首轮起按需把前缀和新页同步复制到 GPU。热页在连续轮次间复用，淘汰时直接释放 GPU 副本。独立拼接的生成缓存会额外占用显存。CPU 和模拟模式可检查取页，但没有 GPU 传输读数。
 
 ## 3. 运行命令与依赖
 
@@ -104,6 +106,28 @@ python -m trajkv.run --config configs/quac.json --mode generate --selector full 
 - **模型**　Qwen3-1.7B，BF16、SDPA，默认 CPU、8 线程。具备兼容环境时加 `--device cuda`。文档按 1,024 token 分块预填充。配置默认生成上限 24，示例缩至 12，仅供调试。正式比较需锁定模板和上限并检查截断。
 - **回放**　切换后端用 `--backend`。保持数据、种子、页大小、文档长度、`--limit` 与源运行一致。首行决定策略、预算、标题和历史设置。回放不重建答案，只复现页码。核对来源运行和轨迹哈希，保留原始文件。
 - **输入条件**　`--title-visible` 控制选页器能否额外看见主题，原文仍有小节标题，模型提示始终含主题。`reference` 使用以往参考回答。`--history-mode generated` 使用本策略已生成的回答。两类历史与两种标题设置分开比较。
+
+### 双层缓存正确性与性能对比
+
+使用相同数据、模型、预算和页码轨迹，先在单篇文档上校验，随后在 10 篇文档上做开发阶段的性能对比。
+
+```sh
+python -S -m trajkv.run --mode replay --backend two_tier --trace fixtures/trace.jsonl --out runs/tier-smoke
+python -m trajkv.run --config configs/quac.json --out runs/trace-one
+python -m trajkv.run --config configs/quac.json --mode replay --real --device cuda --backend two_tier --trace runs/trace-one/turns.jsonl --out runs/tier-check
+python -m trajkv.run --config configs/quac.json --mode generate --device cuda --backend two_tier --verify --out runs/tier-logits
+python -m trajkv.run --config configs/quac.json --limit 10 --out runs/trace-ten
+for backend in reference two_tier; do
+  python -m trajkv.run --config configs/quac.json --limit 10 --mode replay --real --device cuda --backend "$backend" --benchmark --trace runs/trace-ten/turns.jsonl --out "runs/replay-$backend"
+  python -m trajkv.run --config configs/quac.json --limit 10 --mode generate --device cuda --backend "$backend" --benchmark --out "runs/generate-$backend"
+done
+```
+
+`--benchmark` 在同一进程内用首篇文档的首轮预热一次，释放预热缓存后重新开始记录。该选项只用于真实 CUDA 回放或生成，跳过逐轮 KV 校验，不能与 `--verify` 同用。默认真实回放仍逐轮校验 KV。生成对比使用相同的参考历史，同时核对生成运行的页码和选择轨迹一致。
+
+- `h2d_bytes` 统计每轮实际复制的 KV 张量字节数，包含首次加载的前缀和新页，重复热页为零。Reference 的 KV 取页在 GPU 内完成，因此为零。该指标不包含索引、提示词、初始 GPU 到 CPU 的全量转移或传输协议开销。
+- 性能运行额外写出 `cache_stats.jsonl`，按 `run_id/doc_id/turn_id` 与逐轮记录关联。首轮有文档级 `baseline_cuda_bytes`、`prefill_peak_cuda_bytes`、`load_ms`、`load_peak_cuda_bytes`、`loaded_cuda_bytes`。每轮记录取页峰值 `gather_peak_cuda_bytes`、取页完成时 `materialized_cuda_bytes`、取页及生成峰值 `turn_peak_cuda_bytes` 和释放生成副本后的 `resident_cuda_bytes`。
+- 显存读数为 PyTorch CUDA allocator 的实际已分配张量内存（含模型），以每篇的 baseline 为基准可计算额外显存。缓存池预留、驱动及其他进程占用不计入。预填充峰值单独比较，因为双层缓存是在预填充后才转至 CPU。
 
 ## 4. 评分、诊断与验收
 

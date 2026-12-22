@@ -80,7 +80,9 @@ class Qwen:
 
         # Separate wrappers: extending one must not mutate the source.
         def probe(cache, pos):
-            kv = DynamicCache((l.keys, l.values) for l in cache.layers)
+            kv = DynamicCache(
+                (l.keys.to(self.device), l.values.to(self.device)) for l in cache.layers
+            )
             return self.step(kv, x, pos)
 
         a = probe(source.source, source.length + source.prefix_length)

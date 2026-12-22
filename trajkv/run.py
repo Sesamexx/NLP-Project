@@ -7,6 +7,7 @@ import platform
 import subprocess
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import replace
 from importlib.metadata import PackageNotFoundError, version
 from itertools import islice
@@ -56,6 +57,9 @@ def parse(argv=None):
     p.add_argument(
         "--verify", action="store_true", help="Check full logits and selected KV during generation"
     )
+    p.add_argument(
+        "--benchmark", action="store_true", help="Warm up and measure real CUDA KV without checks"
+    )
     p.add_argument("--budget", type=float, default=0.125)
     for key, value in [
         ("page-size", 64),
@@ -79,6 +83,7 @@ def parse(argv=None):
     if (
         type(cfg.title_visible) is not bool
         or type(cfg.mock) is not bool
+        or type(cfg.benchmark) is not bool
         or not cfg.input
         or cfg.limit < 0
         or min(cfg.page_size, cfg.max_new_tokens, cfg.threads, cfg.length) < 1
@@ -94,6 +99,8 @@ def parse(argv=None):
         p.error("--mock requires CPU generate without --verify; fake KV is always checked")
     if uses_real_kv(cfg) and not uses_qwen_tokens(cfg):
         p.error("Real KV requires an adapter with Qwen token IDs")
+    if cfg.benchmark and (not uses_real_kv(cfg) or cfg.device != "cuda" or cfg.verify):
+        p.error("--benchmark requires real CUDA replay or generation without --verify")
     return cfg
 
 
@@ -129,8 +136,10 @@ def reporting_scope(cfg, kv):
         limits.append("Mock answers. F1 tests the scoring pipeline only.")
     if cfg.selector in DIAGNOSTICS:
         limits.append("Uses gold evidence for selection. Diagnostic only.")
-    if cfg.verify:
+    if cfg.verify or (kv == "real" and cfg.mode == "replay" and not cfg.benchmark):
         limits.append("Verification run. Measure performance separately.")
+    if cfg.benchmark:
+        limits.append("One unrecorded warmup. KV checks disabled for timing.")
     if kv == "real" and cfg.backend == "reference":
         limits.append("Full source KV retained. No two-tier offload or memory savings measured.")
     return {
@@ -225,6 +234,17 @@ def replay_rows(cfg):
             yield json.loads(line)
 
 
+def warmup(engine, backend, doc, layout, pages, prompt, generate):
+    source = engine.prefill(doc)
+    try:
+        backend.load(source, layout)
+        cache = backend.materialize(pages)
+        if generate:
+            engine.generate(cache, prompt)
+    finally:
+        backend.close()
+
+
 def run(cfg):
     trace = iter(replay_rows(cfg)) if cfg.trace else None
     provenance = None
@@ -266,7 +286,14 @@ def run(cfg):
 
     rows = []
     seen = set()
-    with (out / "turns.jsonl").open("x", encoding="ascii") as f:
+    cuda = None
+    stats_file = nullcontext(None)
+    if cfg.benchmark:
+        import torch
+
+        cuda = torch.cuda
+        stats_file = (out / "cache_stats.jsonl").open("x", encoding="ascii")
+    with (out / "turns.jsonl").open("x", encoding="ascii") as f, stats_file as stats:
         for episode in islice(dataset.episodes(), cfg.limit or None):
             doc = episode.document
             if doc.doc_id in seen:
@@ -294,13 +321,42 @@ def run(cfg):
             backend = None
             prefill_ms = None
             diff = None
+            doc_stats = {}
             if cfg.mode != "selection":
                 backend = BACKENDS[cfg.backend]()
+                if cuda and len(seen) == 1:
+                    turn = episode.turns[0]
+                    if trace is None:
+                        pages = select(
+                            policy, cfg, layout, turn, (), (), episode.labels.get(1, Labels()), k
+                        )
+                        policy.reset(doc, layout)
+                    else:
+                        pages = tuple(first["page_ids"])
+                    validate(layout, pages, k)
+                    warmup(
+                        engine, backend, doc, layout, pages, Prompt(turn, ()),
+                        cfg.mode == "generate",
+                    )
+                    clock()
+                if cuda:
+                    doc_stats["baseline_cuda_bytes"] = cuda.memory_allocated()
+                    cuda.reset_peak_memory_stats()
                 start = clock()
                 source = engine.prefill(doc) if engine is not None else fake_prefill(doc)
                 if real:
                     prefill_ms = (clock() - start) * 1000
+                if cuda:
+                    doc_stats["prefill_peak_cuda_bytes"] = cuda.max_memory_allocated()
+                    cuda.reset_peak_memory_stats()
+                    start = clock()
                 backend.load(source, layout)
+                if cuda:
+                    doc_stats.update(
+                        load_ms=(clock() - start) * 1000,
+                        load_peak_cuda_bytes=cuda.max_memory_allocated(),
+                        loaded_cuda_bytes=cuda.memory_allocated(),
+                    )
             try:
                 for index, turn in enumerate(episode.turns, 1):
                     if turn.turn_id != index:
@@ -342,10 +398,17 @@ def run(cfg):
                             check_view(full, source, layout, all_pages)
                             diff = engine.verify_full(source, full, prompt)
                             del full
+                            if cfg.backend == "two_tier":
+                                backend.clear_hot()
+                        if cuda:
+                            cuda.reset_peak_memory_stats()
                         start = clock()
                         cache = backend.materialize(pages)
                         gather_ms = (clock() - start) * 1000
-                        if cfg.mock or cfg.verify or trace is not None:
+                        if cuda:
+                            gather_peak = cuda.max_memory_allocated()
+                            materialized = cuda.memory_allocated()
+                        if cfg.mock or cfg.verify or (trace is not None and not cfg.benchmark):
                             check_view(cache, source, layout, pages)
                         h2d, physical, position = (
                             cache.h2d_bytes,
@@ -355,6 +418,20 @@ def run(cfg):
                         if cfg.mode == "generate":
                             gen = engine.generate(cache, prompt)
                         del cache
+                        if cuda:
+                            clock()
+                            cache_stats = dict(
+                                run_id=run_id,
+                                doc_id=doc.doc_id,
+                                turn_id=index,
+                                **(doc_stats if index == 1 else {}),
+                                gather_peak_cuda_bytes=gather_peak,
+                                materialized_cuda_bytes=materialized,
+                                turn_peak_cuda_bytes=cuda.max_memory_allocated(),
+                                resident_cuda_bytes=cuda.memory_allocated(),
+                            )
+                            stats.write(encode(cache_stats) + "\n")
+                            stats.flush()
                     answer = gen.answer if gen else None
                     metrics = evaluate(layout, pages, previous, labels, answer)
                     result = dict(

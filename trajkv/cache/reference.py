@@ -20,6 +20,7 @@ class ReferenceBackend:
     def materialize(self, page_ids):
         src = self.source
         ix = indices(self.layout, page_ids, src.prefix_length)
+        h2d = None
         if isinstance(src.source, tuple):
             kv = tuple([layer[i] for i in ix] for layer in src.source)
         else:
@@ -31,7 +32,9 @@ class ReferenceBackend:
                 (layer.keys.index_select(2, ids), layer.values.index_select(2, ids))
                 for layer in src.source.layers
             )
-        return CacheView(kv, src.prefix_length + src.length, len(ix))
+            if ids.device.type == "cuda":
+                h2d = 0  # No KV tensor payload is fetched from the host.
+        return CacheView(kv, src.prefix_length + src.length, len(ix), h2d)
 
     def close(self):
         self.source = None
