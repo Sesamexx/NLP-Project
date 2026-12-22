@@ -17,6 +17,7 @@ from .cache.reference import check_view, fake_prefill
 from .cache.registry import BACKENDS
 from .contracts import Labels, Prompt, TurnView
 from .data.registry import DATASETS
+from .eval.benchmarks import task_score
 from .eval.metrics import evaluate
 from .eval.oracle import DIAGNOSTICS, intervene
 from .pages import evidence, page_budget, validate
@@ -191,9 +192,9 @@ def metadata(cfg, run_id, real):
     }
 
 
-def aggregate(rows):
+def aggregate(rows, metric=None):
     result = {"turns": len(rows)}
-    for key in (
+    keys = (
         "hit",
         "recall",
         "new_pages",
@@ -202,7 +203,10 @@ def aggregate(rows):
         "gather_ms",
         "ttft_ms",
         "h2d_bytes",
-    ):
+    )
+    if metric:
+        keys += ("task_score",)
+    for key in keys:
         values = [r[key] for r in rows if r[key] is not None]
         result[key] = mean(values) if values else None
         result[key + "_n"] = len(values)
@@ -250,6 +254,13 @@ def run(cfg):
     meta["source_run_id"] = provenance
     write(out / "run.json", meta)
     dataset = DATASETS[cfg.dataset](cfg)
+    metric = getattr(dataset, "metric", None)
+    if metric:
+        scope = meta["reporting"]
+        scope.update(task=dataset.task, task_metric=metric)
+        scope["limitations"].append("Project QA protocol. No gold evidence pages.")
+        if cfg.dataset == "scbench":
+            scope["limitations"].append("At most five turns per document.")
     engine = None
     clock = time.perf_counter
     if cfg.mock:
@@ -356,7 +367,13 @@ def run(cfg):
                             gen = engine.generate(cache, prompt)
                         del cache
                     answer = gen.answer if gen else None
-                    metrics = evaluate(layout, pages, previous, labels, answer)
+                    qa_answer = None if metric else answer
+                    metrics = evaluate(layout, pages, previous, labels, qa_answer)
+                    if metric:
+                        score = task_score(metric, answer, labels.references)
+                        metrics.update(task_score=score, task_metric=metric)
+                        if metric == "qa_f1":
+                            metrics["f1"] = score
                     result = dict(
                         **common,
                         **metrics,
@@ -390,6 +407,8 @@ def run(cfg):
                             if cfg.history_mode == "generated"
                             else next(iter(labels.references), "")
                         )
+                        if metric == "answer_recall" and cfg.history_mode == "reference":
+                            prior = ", ".join(labels.references)
                         history.append((turn.question, prior))
             finally:
                 if backend:
@@ -398,10 +417,16 @@ def run(cfg):
     if not rows or (trace is not None and next(trace, None) is not None):
         raise ValueError("Empty dataset or excess trace rows")
     meta["reporting"].update(documents=len(seen), turns=len(rows))
+    if metric:
+        meta["reporting"]["truncated_documents"] = dataset.truncated
+        if dataset.truncated:
+            meta["reporting"]["limitations"].append(
+                "Middle truncation may remove answer evidence."
+            )
     summary = {
         "reporting": meta["reporting"],
-        "all": aggregate(rows),
-        "followups": aggregate([r for r in rows if r["turn_id"] > 1]),
+        "all": aggregate(rows, metric),
+        "followups": aggregate([r for r in rows if r["turn_id"] > 1], metric),
     }
     if cfg.mock:
         summary["mock"] = True

@@ -48,6 +48,10 @@ Xun 和 Zhao 也不用等 Cheng 写完这套双层缓存。现有程序会保留
 
 在 `trajkv/data/` 准备数据，在 `trajkv/eval/` 检查评分是否正确，再比较各方法的表现。可以先用改编自 QuAC 的问答样本试跑。建议把连续追问、换话题、换题后又问回来的情况分开看。否则，即使追问答得更好、换题答得更差，平均分也可能几乎没变。
 
+## 数据与评测入口
+
+[初始化数据并评测 QuAC、LongBench、SCBench 和 RULER](EVALUATION.md) · [查看三款模型的 426 条历史基线结果](reports/baselines/README.md)
+
 ## 第一次一起跑实验
 
 Zhao 先选几篇文档，给每篇配上一组按顺序排列的问题。Xun 用不同的选页方法跑一遍，把每轮的回答发给 Zhao，把每轮选出的页码发给 Cheng。
