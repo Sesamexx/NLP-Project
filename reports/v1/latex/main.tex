@@ -1,0 +1,173 @@
+\documentclass[11pt]{article}
+\usepackage[final]{acl}
+\usepackage{times,latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype,graphicx,booktabs,amsmath}
+\title{TrajKV-SLM: Which KV Pages Should a Small Language Model\\Fetch for the Next Question?}
+\author{Guzhi Xun\\3A107\And Zetong Zhao\\3A107\And Zhaoyang Cheng\\3A107}
+\begin{document}
+\maketitle
+\begin{abstract}
+A follow-up question often reuses evidence, but a change of subject can make a cached passage irrelevant. We study this trade-off with Qwen3-1.7B and a two-tier cache that keeps 16 of 128 source pages on the GPU. We separate how many pages to fetch from which pages to fetch. In a controlled comparison spanning 320 dialogues, a marginal query coverage rule improves MultiDoc2Dial F1 by 0.88 points with reference history and only 0.12 with model history. A separate retention policy cuts follow-up traffic by 20--27\% on three datasets. Packing transfers saves 5.98 ms over layer-wise copies in a matched backend test. These results support measuring generated answers and actual transfer costs together.
+\end{abstract}
+
+\section*{Project declarations}
+\noindent\textbf{Contributions.} Guzhi Xun developed page selection and model inference. Zetong Zhao handled datasets and evaluation. Zhaoyang Cheng developed the two-tier KV cache.
+
+\noindent\textbf{AI use.} We used OpenAI Codex to assist implementation, run and analyze experiments, and draft and typeset this report.
+
+\noindent\textbf{PI support.} The project received no support from a principal investigator.
+
+\section{Introduction}
+Consider a reader answering several questions about a document. The first answer may require one paragraph. A pronoun in the next question may make that same paragraph indispensable even if few words overlap with it. A new topic creates the opposite problem. A strong preference for recent evidence can crowd out exactly the pages the model needs to read next.
+
+A transformer can reuse the key and value (KV) tensors produced while reading the document. Keeping all of them on the GPU can be expensive. In our model, even an 8,192-token document requires 896 MiB of source KV. Moving the complete cache to host memory saves GPU space but introduces a transfer decision at every turn.
+
+Query-aware sparse attention methods such as QUEST estimate which pages matter using the attention query and page statistics \citep{quest}. We study a complementary decision at the dialogue level. Before decoding, a lightweight selector sees the current question, the previous scores and the pages already resident. It chooses one set of pages shared across layers. This gives us direct control over CPU-to-GPU traffic without training an additional model.
+
+We ask three questions. Can history reduce traffic while preserving useful evidence? At a fixed transfer budget for \emph{each question}, does better ranking improve answers? Finally, how much of the resulting memory saving and latency change survives real KV operations? We address them with traffic-matched interventions, generated dialogue histories and separate backend measurements.
+
+\section{Method}
+\subsection{A fixed source and a changing working set}
+We prefill the source once and retain an immutable BF16 copy in CPU memory. The GPU working set $H_t$ contains 16 pages of 64 tokens each. We pin the first and last pages and store a 29-token prompt prefix separately. On turn $t$, we fetch only $H_t\setminus H_{t-1}$. We concatenate the selected tensors in original document order into a private decoding cache. Keys retain their original positions. Although the gathered prefix and source occupy 1,053 physical positions, the question starts at absolute position 8,221. The decoder cannot overwrite the source with its own outputs.
+
+Qwen3-1.7B \citep{qwen} has 28 layers with eight KV heads of width 128. Keys and values therefore occupy $28\times 2\times 8\times128\times2$ bytes per token. A page costs 7 MiB to fetch. Initial loading costs 115.17 MiB including the prefix. Our \textsc{Packed} backend stacks all layers for each missing page before copying it to the GPU, replacing many small transfers with one per page.
+
+\subsection{Choosing how much to retain}
+For each distinct non-stopword query term, we weight its frequency $f$ on a page by $2.2f/(f+1.2)$ and its inverse page frequency by $\log(129/(d+0.5))$, where $d$ counts pages containing the term. We sum over terms and normalize by the largest page score. Unmatched questions yield zero scores. Denote the resulting vector by $r_t$. Our history signal is
+\begin{equation}
+ h_1=r_1,\qquad h_t=0.6h_{t-1}+0.4r_t.
+\end{equation}
+A matching passage may continue across boundaries. Each page $j$ propagates its score to pages $j-2$ through $j+8$, decaying by $0.8$ per page. The largest contribution at each destination gives $s_t$.
+
+\paragraph{Reuse.}
+Add 0.05 to the scores of resident pages and take the highest scoring free pages. This maximizes total score minus 0.05 per load at a fixed set size. Equivalently, a candidate must outweigh the weakest replaceable resident by the cost of bringing it in, up to tie breaking.
+
+\paragraph{Keep Auto.}
+Let $S^*$ be the sum of the 14 best optional scores. Let $c$ be the fraction of the squared mass of $r_t$ on resident pages, taking $c=1$ when the mass is zero. Keep Auto minimizes new loads subject to retaining at least $(0.99-0.09c)S^*$ in optional scores. For any given number of exchanges, keeping the strongest residents and admitting the strongest nonresidents maximizes that sum. Exchanging in order until the threshold is met therefore minimizes equal-cost loads. The guarantee concerns the score, not answer quality.
+
+\subsection{Changing only the incoming ranking}
+We run a metadata-only copy of Reuse online. It supplies the exact number $m_t$ of pages to fetch on each question. The first turn is identical for all policies. On later turns, each policy keeps the two mandatory pages and its best $14-m_t$ optional residents under $s_t$. Only the ranking of nonresident candidates differs. Three rules use fixed coefficients across all datasets.
+
+\paragraph{Diversity.}
+For a candidate $i$, let $z_i$ be its largest TF-IDF cosine similarity to any retained or already admitted page. Greedily maximize $s_t(i)(1-0.35z_i)$ to discourage redundant text.
+
+\paragraph{Marginal coverage.}
+Let $u_i$ be the share of total query inverse-frequency weight newly covered by $i$. A term already present in a retained or admitted page earns no further credit. Greedily maximize $s_t(i)+0.35u_i$. This rule uses lexical coverage, without access to annotated evidence.
+
+\paragraph{Query.}
+Rank by an equal mixture of $s_t$ and the locally propagated current score $r_t$. This gives the latest question more influence over admissions.
+
+We test each rule as a continuous trajectory and as a one-step intervention. For the latter, we restore the previous Reuse set before each question. This also fixes the identities of all retained pages. The auxiliary restoration is experimental setup. The actual decision payload remains $7m_t$ MiB in both designs.
+
+\section{Experiments}
+\subsection{Data and evaluation}
+We use CoQA \citep{reddy-etal-2019-coqa}, DoQA \citep{campos-etal-2020-doqa} via ChatRAG-Bench, and MultiDoc2Dial \citep{feng-etal-2021-multidoc2dial}. We insert source texts among randomized same-domain distractors to form fixed 8K contexts. For MultiDoc2Dial, offline preprocessing uses document annotations to ensure the source pool includes the relevant documents. These are controlled QA subsets, not leaderboard evaluations.
+
+The standard group contains 72 CoQA and 72 DoQA dialogues with four turns each, plus 48 MultiDoc2Dial dialogues with five turns each. We score all 624 follow-ups. After freezing the policies, we extend the same preprocessing stream with 48, 48 and 32 previously unused dialogue IDs, respectively. This adds 416 follow-ups. Source materials can recur. We report the cohorts separately before pooling.
+
+One RTX 4090 D runs BF16 scaled dot-product attention and greedy generation up to 64 tokens. Answer F1 is the maximum normalized token overlap across references, scaled to 100. A hit requires all annotated pages. Three standard DoQA follow-ups lack unambiguous spans and remain in F1. Reference history provides earlier gold answers. Model history feeds each policy its own earlier generations. Neither supplies the current answer to the selector.
+
+We resample whole dialogues in pairs 10,000 times with seed 107. Intervals are percentile 95\% intervals unless specified. Pooled analyses resample within each cohort, preserving the pairing across histories. For the ranking study, every method materializes real KV. Identical page sets and prompt histories within a question share one greedy response. Six batches produce 6,512 distinct decodes. We measure latency separately.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{lrrr}
+\toprule
+Policy & CoQA & DoQA & MultiDoc \\
+\midrule
+Tail window &24.17&21.24&16.59\\
+Current &42.16&27.20&24.88\\
+Reuse &52.47&31.38&24.17\\
+Keep Auto &51.92&31.06&24.08\\
+Full source &55.40&27.10&26.39\\
+\midrule
+Reuse MiB &25.41&29.26&29.64\\
+Keep Auto MiB &20.25&21.45&23.62\\
+\bottomrule
+\end{tabular}
+\caption{Standard follow-ups with reference history. Upper rows give answer F1. Lower rows give mean KV payload per follow-up. Full uses all 128 pages.}
+\label{tab:baseline}
+\end{table}
+
+\subsection{How much history is useful?}
+Table~\ref{tab:baseline} compares the policies with a tail window, retrieval using only the current question and a full-source reference. Reuse improves on the window across all datasets. It beats Current by 10.31 points on CoQA but trails by 0.71 on MultiDoc2Dial. Full access can also leave the model vulnerable to distractors and generation errors.
+
+Keep Auto saves 20.3\%, 26.7\% and 20.3\% of follow-up bytes relative to Reuse. The F1 differences are $-0.55$, $-0.32$ and $-0.08$. All three intervals include zero. These measurements do not establish equivalence. Including the initial load reduces the corresponding savings to 8.1\%, 11.5\% and 10.3\%.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.88\textwidth]{intervals.png}
+\caption{Changing the incoming page ranking at identical per-question transfer cost. Dots show mean answer F1 differences from Reuse on the standard sample with reference history. Bars resample paired dialogues.}
+\label{fig:rank}
+\end{figure*}
+
+\subsection{Does reranking improve answers?}
+Figure~\ref{fig:rank} shows the nine standard comparisons. Query changes 79, 131 and 137 selected sets, respectively, the most of the three alternatives on every dataset. Its F1 changes are only $+0.25$, $-0.41$ and $-0.13$. Diversity gains 0.84 on DoQA with an interval of $[-0.08,2.18]$. Its CPU selection cost is also the highest. Across four rotated passes, median follow-up times are 0.67 ms for Reuse, 4.93 for Diversity, 1.17 for marginal coverage and 0.83 for Query.
+
+The strongest result is marginal coverage on MultiDoc2Dial. It improves F1 from 24.17 to 25.16, a paired gain of 0.99 $[0.15,2.20]$. A Bonferroni interval across nine primary ranking comparisons is $[0.03,2.85]$. The one-step intervention reduces the estimate to 0.63 $[-0.04,1.78]$. Earlier admissions can therefore matter when interpreting an online trajectory.
+
+\paragraph{A hit can conceal a large answer change.}
+Coverage changes 49 of 192 page sets. Eleven answers gain F1 and three lose it. Twelve of these 14 changes occur with the same hit flag. Overall hit rate actually falls from 70.83\% to 69.79\%.
+
+For one acquisition-notices question, both policies fetch six pages and select the annotated pages 94 and 95. Their final sets differ only in page 98 versus 123. Reuse answers about a different section. Coverage describes procurement notices, raising F1 from zero to 92.31. This one question contributes 0.48 points to the mean. Removing the two largest positive changes leaves a mean gain of 0.29. Under model history both methods score 28.57 on the same question.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{llrrr}
+\toprule
+Group & History & CoQA & DoQA & MultiDoc\\
+\midrule
+Original & Ref. & +0.13 & $-$0.08 & +0.99\\
+Added & Ref. & +1.31 & +0.32 & +0.72\\
+Original & Model & 0.00 & $-$1.20 & +0.25\\
+Added & Model & +0.69 & +0.58 & $-$0.07\\
+\bottomrule
+\end{tabular}
+\caption{Marginal coverage minus Reuse in F1 points. Changing prior answers leaves the selected pages and bytes unchanged within each policy.}
+\label{tab:replicate}
+\end{table}
+
+\subsection{Replication and answer history}
+On the additional dialogues, coverage again has a positive reference-history estimate for MultiDoc2Dial, $+0.72$ $[-0.27,1.82]$ (Table~\ref{tab:replicate}). None of the nine additional reference-history intervals excludes zero. Just two questions account for the CoQA improvement.
+
+Pooling both cohorts on MultiDoc2Dial gives $+0.88$ $[0.21,1.71]$ with reference history and $+0.12$ $[-0.11,0.43]$ with model history. The paired change in the advantage is $-0.76$ $[-1.61,-0.07]$. This exploratory interaction measures the effect of the complete dialogue history. It cannot isolate which earlier answer caused the difference. We found no consistent gain under generated history across datasets.
+
+\subsection{Leaving a topic and returning}
+We pair two 4,096-token passages from QuAC \citep{choi-etal-2018-quac} and ask questions in the order A, A, B, B, A. Explicit questions name the topic on turns 1, 3 and 5. The original wording retains ambiguous references. Both versions use the same 108 pairs.
+
+At the first switch and return, Query gains 0.59 points with explicit topics and 0.16 with original wording. All six matched-ranking intervals on these change turns include zero. In a separate comparison allowing the page count to vary, Keep Auto trails Reuse by 2.27 points $[-4.36,-0.29]$ on the original wording. This stress test suggests caution when restricting traffic during ambiguous changes.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrr}
+\toprule
+Backend & Resident & Peak & TTFT\\
+\midrule
+GPU source & 4189.55 & 4344.12 & 35.13\\
+Layer-wise & 3405.55 & 4294.89 & 51.57\\
+Packed & 3405.55 & 4294.89 & 45.59\\
+Token-major & 3405.55 & 4294.89 & 39.25\\
+\bottomrule
+\end{tabular}
+\caption{Matched backend replay on 12 QuAC dialogues. Memory is allocated GPU MiB. Time to first token (TTFT) is in ms. The GPU reference also decodes from 16 selected pages.}
+\label{tab:backend}
+\end{table}
+
+\section{System measurements}
+We rotate four backends across four runs on identical page lists and verify equal answers (Table~\ref{tab:backend}). Keeping BF16 source KV on the CPU saves 784 MiB between turns. Peak memory falls by only 49.2 MiB because full prefill still runs on the GPU. Packed reduces follow-up TTFT by 5.98 ms over layer-wise copies. A token-major host layout further reduces TTFT but raises one-time loading from 309 to 492 ms. Its mean batch duration is 54.59 seconds versus 51.43 for Packed.
+
+We separately compare Reuse and Keep Auto with Packed on 64 dialogues. We balance ABBA and BAAB orders within each dataset and average the two timings per policy. Across 208 follow-ups Keep Auto saves 1.97, 2.65 and 2.48 ms per question on CoQA, DoQA and MultiDoc2Dial. Each interval excludes zero. Timing includes selection, gathering and the first decoding step. It excludes prefill, initial offload and later decoding. These savings do not measure end-to-end throughput.
+
+\section{Conclusion}
+We favor Reuse with Packed when answer quality under uncertain topic shifts matters. Keep Auto offers a lower-traffic alternative. Marginal coverage is promising for multi-document questions, but its gains weaken when the model supplies earlier answers. Fixing the transfer schedule and measuring generated answers exposes both the opportunities and the limits of page reranking.
+
+\section*{Limitations}
+Our experiments use one model, one GPU and filtered English datasets. The contexts contain constructed distractors. Source documents can recur across dialogue IDs. The fixed schedule inherits Reuse's decisions about when to fetch pages. Other schedules may favor different rankings. Lexical F1 measures overlap and can penalize correct paraphrases. Apart from the specified nine-way adjustment, intervals are exploratory and unadjusted. We have not validated longer-context compression estimates, learned retrieval heads, INT4 storage or asynchronous transfer.
+
+\bibliography{datasets,related}
+\end{document}
